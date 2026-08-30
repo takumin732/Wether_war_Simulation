@@ -1,0 +1,21 @@
+{
+  "name": "meteo-tactical-mas",
+  "private": true,
+  "version": "1.0.0",
+  "description": "気象×戦況マルチエージェント勝敗シミュレーター",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "bake": "node scripts/bake-theater.mjs",
+    "bake:all": "node scripts/bake-theater.mjs --all",
+    "llm-proxy": "node server/llm-proxy.mjs"
+  },
+  "dependencies": {
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "vite": "^7.1.0"
+  }
+}

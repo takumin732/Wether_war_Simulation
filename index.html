@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>気象×戦況マルチエージェント勝敗シミュレーター</title>
+<meta name="description" content="実測気象データと3D地形のうえで、無人機部隊エージェントと機甲部隊エージェントの行動判断をモンテカルロ試行し、気象条件による優劣の反転を観測する分析シミュレーター。" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%8C%A6%EF%B8%8F%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body>
+
+<!-- ═══════════════ ヘッダ ═══════════════ -->
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark">◈</span>
+    <div>
+      <h1>気象×戦況マルチエージェント勝敗シミュレーター</h1>
+      <p>Meteo-Coupled Tactical Multi-Agent Simulator — 気象条件による攻撃手段の優劣反転の観測</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <label class="field inline">
+      <span>役割</span>
+      <select id="role-select">
+        <option value="analyst">分析官</option>
+        <option value="approver">承認者</option>
+        <option value="viewer">閲覧者</option>
+      </select>
+    </label>
+    <div id="review-badge" class="badge badge-draft" title="人間のレビューを経ていない分析仮説です">未承認の分析仮説</div>
+    <button id="run-btn" class="btn btn-primary">シミュレーション実行</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<!-- ═══════════════ 本体 ═══════════════ -->
+<main class="layout">
+
+  <!-- ───── 左: 入力 ───── -->
+  <aside class="panel panel-left">
+    <section class="block">
+      <h2>1. 対象エリア</h2>
+      <label class="field">
+        <span>シアター</span>
+        <select id="theater-select"></select>
+      </label>
+      <div id="theater-info" class="info-grid"></div>
+      <p id="theater-note" class="note"></p>
+    </section>
+
+    <section class="block">
+      <h2>2. 気象条件</h2>
+      <div class="seg" id="weather-mode">
+        <button data-mode="live" class="is-active">実データ（日時指定）</button>
+        <button data-mode="manual">手動設定</button>
+      </div>
+
+      <div id="weather-live" class="mode-body">
+        <label class="field">
+          <span>日時（UTC）</span>
+          <input type="datetime-local" id="weather-datetime" step="3600" />
+        </label>
+        <div class="quick-dates" id="quick-dates"></div>
+        <p class="note">Open-Meteo から当該日時の解析／予報値を取得します（2022-01-01 以降）。視程・突風・土壌水分・積雪深を含みます。</p>
+      </div>
+
+      <div id="weather-manual" class="mode-body" hidden>
+        <label class="field">
+          <span>プリセット</span>
+          <select id="weather-preset"></select>
+        </label>
+        <p id="preset-hint" class="note"></p>
+        <div id="weather-sliders" class="sliders"></div>
+      </div>
+
+      <div id="weather-readout" class="readout"></div>
+    </section>
+
+    <section class="block">
+      <h2>3. シナリオ設定</h2>
+      <label class="field">
+        <span>モンテカルロ試行回数 <b id="trials-val">100</b></span>
+        <input type="range" id="trials" min="20" max="500" step="10" value="100" />
+      </label>
+      <label class="field">
+        <span>電子戦環境（気象非依存の環境条件）</span>
+        <select id="ew-level">
+          <option value="low">低（妨害は限定的）</option>
+          <option value="medium" selected>中</option>
+          <option value="high">高（強い妨害下）</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>無人機部隊の作戦方針</span>
+        <select id="uas-posture"><option value="">自動決定（エージェントに委ねる）</option></select>
+      </label>
+      <label class="field">
+        <span>機甲部隊の作戦方針</span>
+        <select id="armor-posture"><option value="">自動決定（エージェントに委ねる）</option></select>
+      </label>
+      <label class="check">
+        <input type="checkbox" id="do-sensitivity" checked />
+        <span>感度解析を含める（根拠パネル用に各気象要素を単独で振って再実行）</span>
+      </label>
+    </section>
+
+    <section class="block collapsible" id="params-block">
+      <h2 class="collapsible-head">4. 評価パラメータ <small>F-08</small><span class="chev">▾</span></h2>
+      <div class="collapsible-body">
+        <p class="note">公知の工学的性質から構成した解析用の係数です。変更は監査ログに記録され、承認状態は未承認に戻ります。</p>
+        <div id="param-editor"></div>
+        <button id="param-reset" class="btn btn-ghost btn-sm">既定値に戻す</button>
+      </div>
+    </section>
+  </aside>
+
+  <!-- ───── 中央: 3D + 勝率 ───── -->
+  <section class="panel panel-center">
+    <div class="viewport">
+      <canvas id="scene"></canvas>
+      <div class="viewport-hud">
+        <div class="hud-group" id="overlay-buttons"></div>
+        <div class="hud-group">
+          <button class="hud-btn" id="view-reset" title="視点をリセット">俯瞰</button>
+          <button class="hud-btn" id="view-top" title="真上から">平面</button>
+          <button class="hud-btn" id="view-capture" title="現在の3Dビューを PNG で保存">画像</button>
+          <label class="hud-slider" title="標高の強調率">高さ ×<b id="exag-val">6</b>
+            <input type="range" id="exag" min="2" max="14" step="1" value="6" />
+          </label>
+        </div>
+      </div>
+      <div class="viewport-legend" id="overlay-legend"></div>
+      <div class="viewport-scale">
+        <span class="scale-bar"></span><span>1 km</span>
+      </div>
+      <div id="scene-status" class="scene-status">地形を読み込み中…</div>
+    </div>
+
+    <div class="center-bottom">
+      <div class="card card-gauge">
+        <h3>勝敗確率 <small>モンテカルロ集計</small></h3>
+        <div id="win-gauge"></div>
+      </div>
+      <div class="card card-trials">
+        <h3>試行の内訳 <small>1マス＝1試行</small></h3>
+        <div id="trial-strip"></div>
+        <div id="playback" class="playback" hidden>
+          <div class="playback-head">
+            <span>代表試行の再生</span>
+            <button id="play-btn" class="btn btn-ghost btn-sm">▶ 再生</button>
+          </div>
+          <input type="range" id="play-range" min="0" max="0" value="0" />
+          <div id="play-readout" class="play-readout"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ───── 右: 根拠 ───── -->
+  <aside class="panel panel-right">
+    <nav class="tabs" id="tabs">
+      <button data-tab="evidence" class="is-active">根拠</button>
+      <button data-tab="index">インデックス</button>
+      <button data-tab="log">行動ログ</button>
+      <button data-tab="osint">OSINT</button>
+      <button data-tab="trace">トレース</button>
+      <button data-tab="review">承認</button>
+      <button data-tab="sources">出典</button>
+    </nav>
+
+    <div class="tab-body" id="tab-evidence">
+      <div id="scenarios"></div>
+      <h3 class="sec">気象要因の寄与</h3>
+      <div id="evidence-factors"></div>
+      <h3 class="sec">感度解析 <small>要素を振って再実行した実測</small></h3>
+      <div id="sensitivity"></div>
+    </div>
+
+    <div class="tab-body" id="tab-index" hidden>
+      <h3 class="sec">ミリタリーインデックス <small>F-05 / F-06 / F-07</small></h3>
+      <div id="index-bars"></div>
+      <h3 class="sec">地表状態の導出</h3>
+      <div id="ground-reasons"></div>
+      <h3 class="sec">評価内訳</h3>
+      <div id="index-notes"></div>
+    </div>
+
+    <div class="tab-body" id="tab-log" hidden>
+      <h3 class="sec">エージェント行動ログ <small>代表試行の全ティック</small></h3>
+      <p class="note">各ティックで両エージェントが比較した選択肢と、その効用の内訳を表示します。行をクリックすると判断根拠が展開されます。</p>
+      <div id="action-log"></div>
+    </div>
+
+    <div class="tab-body" id="tab-osint" hidden>
+      <h3 class="sec">前線状況サマリー <small>F-12</small></h3>
+      <div id="osint-findings"></div>
+      <h3 class="sec">地理タグ <small>F-10</small></h3>
+      <div id="osint-geo"></div>
+      <div id="osint-disclaimer" class="callout"></div>
+    </div>
+
+    <div class="tab-body" id="tab-trace" hidden>
+      <h3 class="sec">パイプライン実行トレース <small>F-17 / F-18 / F-19 / F-20</small></h3>
+      <div id="pipeline"></div>
+      <h3 class="sec">妥当性チェック <small>F-16</small></h3>
+      <div id="validity"></div>
+      <h3 class="sec">監査ログ <small>F-24 / F-27</small></h3>
+      <div class="row-btns">
+        <button id="export-audit-json" class="btn btn-ghost btn-sm">JSON 出力</button>
+        <button id="export-audit-csv" class="btn btn-ghost btn-sm">CSV 出力</button>
+      </div>
+      <div id="audit-log"></div>
+    </div>
+
+    <div class="tab-body" id="tab-review" hidden>
+      <h3 class="sec">人間によるレビュー・承認 <small>F-25</small></h3>
+      <div class="callout callout-warn">
+        本システムは意思決定を代行しません。出力は<b>仮説</b>であり、承認を経るまで下流の利用対象になりません
+        （要件定義書 2.5 節・7.6 節）。
+      </div>
+      <div id="review-state"></div>
+      <label class="field"><span>レビュー所見</span><textarea id="review-note" rows="4" placeholder="評価の妥当性、前提の適否、留意事項など"></textarea></label>
+      <div class="row-btns">
+        <button id="approve-btn" class="btn btn-primary btn-sm">承認する</button>
+        <button id="reject-btn" class="btn btn-ghost btn-sm">差し戻す</button>
+      </div>
+      <h3 class="sec">レポート出力 <small>F-21 / F-23</small></h3>
+      <div class="row-btns">
+        <button id="export-report" class="btn btn-ghost btn-sm">レポート（HTML）</button>
+        <button id="export-json" class="btn btn-ghost btn-sm">結果データ（JSON）</button>
+      </div>
+      <p class="note">未承認の状態で出力したレポートには「未承認」の明示が入ります。</p>
+    </div>
+
+    <div class="tab-body" id="tab-sources" hidden>
+      <h3 class="sec">データソース <small>要求6 / F-11</small></h3>
+      <div id="sources-list"></div>
+      <h3 class="sec">要件トレーサビリティ</h3>
+      <p class="note">要件定義書・機能一覧書の 27 機能に対する本デモの実装状況です。</p>
+      <div id="traceability"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- ═══════════════ 下部: 閾値マップ ═══════════════ -->
+<section class="drawer" id="drawer">
+  <header class="drawer-head">
+    <h2>優劣の反転閾値マップ <small>視程 × 地表状態の2次元スイープ</small></h2>
+    <div class="drawer-actions">
+      <label class="field inline"><span>1セルあたり試行</span>
+        <select id="sweep-trials">
+          <option value="40">40</option>
+          <option value="80" selected>80</option>
+          <option value="150">150</option>
+        </select>
+      </label>
+      <button id="sweep-btn" class="btn btn-primary btn-sm">スイープ実行</button>
+      <button id="drawer-toggle" class="btn btn-ghost btn-sm">折りたたむ</button>
+    </div>
+  </header>
+  <div class="drawer-body">
+    <div class="sweep-wrap">
+      <div id="sweep-progress" class="sweep-progress" hidden><i></i><span></span></div>
+      <div id="sweep"></div>
+    </div>
+    <aside class="sweep-side">
+      <div id="sweep-detail" class="sweep-detail">
+        <p class="muted">セルにカーソルを合わせると、その気象条件での内訳が表示されます。</p>
+      </div>
+      <div id="sweep-insight" class="sweep-insight"></div>
+    </aside>
+  </div>
+</section>
+
+<footer class="footer">
+  <div id="footer-sources"></div>
+  <p class="disclaimer">
+    本アプリケーションは <b>分析・研究目的のシミュレーション</b> です。公開されている気象データ・地形データ・一般的な工学的性質のみを用いており、
+    実在の部隊配置・作戦計画・装備諸元は一切含みません。地図上の解析点は地形条件を比較するために置かれた座標であり、実在の部隊位置を示すものではありません。
+    出力は確定情報ではなく仮説であり、いかなる実際の意思決定の根拠としても用いられることを意図していません。
+  </p>
+</footer>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
