@@ -214,7 +214,7 @@ export function createScene(canvas) {
     }
 
     // 既定: 土地被覆 + 標高段彩
-    if (T.water[i] >= 2) return [38, 74, 116];
+    if (T.water[i] >= 3) return [38, 74, 116];
     if (T.urban[i]) return [126, 122, 118];
     if (T.forest[i]) return [46, 88, 54];
     // 標高段彩（低=緑がかった土色、高=明るい黄土）
@@ -450,6 +450,170 @@ export function createScene(canvas) {
     if (columnMesh) columnMesh.visible = false;
   }
 
+  /* ---------------------------------------------------------------- */
+  /* FPV（ドローン一人称視点）                                        */
+  /* ---------------------------------------------------------------- */
+
+  /** FPV カメラ（メインカメラとは独立した専用オブジェクト） */
+  const fpvCamera = new THREE.PerspectiveCamera(70, 16 / 9, 0.5, 1200);
+
+  /** FPV ドローン位置を示す機体マーカーと視野錐台ビジュアライザー */
+  const fpvGroup = new THREE.Group();
+  fpvGroup.visible = false;
+  scene.add(fpvGroup);
+
+  // ドローン本体（小さな平たい直方体＝機体シルエット）
+  const fpvBodyGeo = new THREE.BoxGeometry(3.2, 0.5, 3.2);
+  const fpvBodyMat = new THREE.MeshStandardMaterial({ color: 0x00e5ff, emissive: 0x00b8d9, emissiveIntensity: 0.9, roughness: 0.3 });
+  const fpvBody = new THREE.Mesh(fpvBodyGeo, fpvBodyMat);
+  fpvGroup.add(fpvBody);
+
+  // 視野錐台ラインフレーム（一度だけ構築）
+  const fpvFrustumGeo = new THREE.BufferGeometry();
+  const fpvFrustumMat = new THREE.LineBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.45 });
+  const fpvFrustumLine = new THREE.LineSegments(fpvFrustumGeo, fpvFrustumMat);
+  fpvGroup.add(fpvFrustumLine);
+  {
+    const fovH = THREE.MathUtils.degToRad(35);
+    const fovV = THREE.MathUtils.degToRad(25);
+    const reach = 18;
+    const hx = Math.tan(fovH) * reach;
+    const hyUp = Math.tan(fovV) * reach * 0.4;
+    const hyDn = -Math.tan(fovV) * reach * 0.5;
+    const O = () => new THREE.Vector3(0, 0, 0);
+    const C = (x, y) => new THREE.Vector3(x, y, -reach);
+    fpvFrustumGeo.setFromPoints([
+      O(), C(-hx, hyUp), O(), C(hx, hyUp), O(), C(-hx, hyDn), O(), C(hx, hyDn),
+      C(-hx, hyUp), C(hx, hyUp), C(hx, hyUp), C(hx, hyDn),
+      C(hx, hyDn), C(-hx, hyDn), C(-hx, hyDn), C(-hx, hyUp),
+    ]);
+  }
+
+  /**
+   * ドローン一人称視点（FPV）をオフスクリーン WebGLRenderTarget に描画し
+   * dataURL で返す。メインビュー・カメラはいっさい変更しない。
+   *
+   * 設計上の約束（SD-AgentFoundry-3D と同じ）:
+   *  - マーカー・経路線・部隊シンボルは写さない。解析用の記号が写り込むと
+   *    モデルが地形ではなく記号を読んでしまい、何を見て判断したのか不明になる。
+   *  - 気象視程を霧として反映する。数値と画像が食い違わないようにするため。
+   *
+   * @param {object} opts
+   * @param {number}  opts.fromIdx      カメラを置くセルインデックス（経路上の点）
+   * @param {number}  opts.lookIdx      注視するセルインデックス
+   * @param {number}  [opts.altM=80]    地表からの高度（m）
+   * @param {number}  [opts.visibilityM] 気象視程（m）。指定すると霧として反映
+   * @param {number}  [opts.width=768]
+   * @param {number}  [opts.height=432]
+   * @param {number}  [opts.fov=70]
+   * @returns {string|null}  dataURL。地形ロード前は null。
+   */
+  function renderFpv({ fromIdx, lookIdx, altM = 80, visibilityM = null, width = 768, height = 432, fov = 70 }) {
+    if (!T) return null;
+
+    // 高度は地形と同じ exaggeration スケールで扱う
+    const eye = idxToWorld(fromIdx);
+    eye.y += (altM * exaggeration) / 100;
+    const look = idxToWorld(lookIdx);
+
+    // 俯瞰ビュー上のドローンマーカー位置を更新
+    fpvCamera.position.copy(eye);
+    fpvCamera.lookAt(look);
+    fpvGroup.position.copy(eye);
+    fpvGroup.rotation.y = Math.atan2(eye.x - look.x, eye.z - look.z);
+    fpvGroup.visible = true;
+
+    // 解析用オーバーレイ・マーカーを一時非表示にして純粋な地形だけを写す
+    const savedMarkers = markers.visible;
+    const savedOverlay = groupOverlay.visible;
+    const savedColumn = columnMesh?.visible ?? false;
+    markers.visible = false;
+    groupOverlay.visible = false;
+    fpvGroup.visible = false;
+    if (columnMesh) columnMesh.visible = false;
+
+    // 視程を霧として反映
+    const savedFog = scene.fog;
+    const savedBg = scene.background;
+    if (visibilityM != null) {
+      const visUnits = Math.max(1.5, visibilityM / 100);
+      const fogColor = 0xa8b4c2;
+      scene.fog = new THREE.Fog(fogColor, visUnits * 0.12, visUnits);
+      scene.background = new THREE.Color(fogColor);
+    }
+
+    // オフスクリーンレンダリング
+    const cam = new THREE.PerspectiveCamera(fov, width / height, 0.1, 1200);
+    cam.position.copy(eye);
+    cam.lookAt(look);
+    const target = new THREE.WebGLRenderTarget(width, height, { depthBuffer: true });
+    target.texture.colorSpace = THREE.SRGBColorSpace;
+    const prevTarget = renderer.getRenderTarget();
+    renderer.setRenderTarget(target);
+    renderer.render(scene, cam);
+    const buf = new Uint8Array(width * height * 4);
+    renderer.readRenderTargetPixels(target, 0, 0, width, height, buf);
+    renderer.setRenderTarget(prevTarget);
+    target.dispose();
+
+    // 元に戻す
+    markers.visible = savedMarkers;
+    groupOverlay.visible = savedOverlay;
+    fpvGroup.visible = true;
+    if (columnMesh) columnMesh.visible = savedColumn;
+    scene.fog = savedFog;
+    scene.background = savedBg;
+
+    // WebGL は左下原点 → 上下反転して通常の 2D 座標系へ
+    const off = document.createElement('canvas');
+    off.width = width;
+    off.height = height;
+    const octx = off.getContext('2d');
+    const img = octx.createImageData(width, height);
+    for (let y = 0; y < height; y++) {
+      const src = (height - 1 - y) * width * 4;
+      img.data.set(buf.subarray(src, src + width * 4), y * width * 4);
+    }
+    octx.putImageData(img, 0, 0);
+    return off.toDataURL('image/jpeg', 0.88);
+  }
+
+  /**
+   * 機甲部隊の進出経路の指定位置の上空から FPV 撮影する便利ラッパー。
+   * 俯瞰ビュー上にドローンマーカーを表示し、dataURL を返す。
+   *
+   * @param {object}  routes      prepareScenario が返す { road, cross }
+   * @param {number}  [progress]  経路上の位置（0〜1）
+   * @param {number}  [altM]      飛行高度（m）
+   * @param {number}  [visibilityM] 気象視程（霧の強度に使用）
+   * @returns {{ dataUrl:string|null, meta:object }}
+   */
+  function autoFpv(routes, progress = 0.45, altM = 80, visibilityM = null) {
+    if (!T || !routes) return { dataUrl: null, meta: null };
+    const r = routes.road ?? routes.cross;
+    if (!r || r.path.length < 2) return { dataUrl: null, meta: null };
+
+    const k    = Math.max(0, Math.min(r.path.length - 2, Math.round(progress * (r.path.length - 1))));
+    const kFwd = Math.min(r.path.length - 1, k + 3);
+    const fromIdx = r.path[k];
+    const lookIdx = r.path[kFwd];
+
+    // 方位を計算してメタ情報に含める
+    const n = T.n;
+    const dx = (lookIdx % n) - (fromIdx % n);
+    const dy = Math.floor(lookIdx / n) - Math.floor(fromIdx / n);
+    const azimuthDeg = Math.round(Math.atan2(dx, dy) * 180 / Math.PI);
+
+    const dataUrl = renderFpv({ fromIdx, lookIdx, altM, visibilityM, width: 768, height: 432 });
+    const meta = { altM, azimuthDeg, progressPct: progress * 100 };
+    return { dataUrl, meta };
+  }
+
+  /** FPV マーカーを俯瞰ビューから消す（VLM オフ時） */
+  function hideFpv() {
+    fpvGroup.visible = false;
+  }
+
   function setOverlay(mode) {
     overlay = mode;
     paintTexture();
@@ -491,7 +655,7 @@ export function createScene(canvas) {
 
   return {
     setTheater, setRoutes, setOverlay, setHeat, setTrafficFn, setExaggeration,
-    setPlayback, hidePlayback, resize,
+    setPlayback, hidePlayback, resize, renderFpv, autoFpv, hideFpv,
     /**
      * 現在の視点を画像データ URL として返す。
      * 明示的に 1 フレーム描画してから読み出すので、タブが非表示で

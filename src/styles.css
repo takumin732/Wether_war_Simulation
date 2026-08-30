@@ -142,6 +142,35 @@ input[type="range"] { width: 100%; accent-color: #3688b2; }
 .sliders label { display: flex; justify-content: space-between; font-size: 11px; color: var(--fg-2); margin-bottom: 2px; }
 .sliders label b { color: var(--fg); font-variant-numeric: tabular-nums; }
 
+code { font-family: var(--mono); font-size: .92em; background: var(--bg-3); padding: 0 3px; border-radius: 3px; }
+
+.vlm-status { font-size: 10.5px; margin: 4px 0 2px; padding: 5px 8px; border-radius: 5px; background: var(--bg-3); border: 1px solid var(--line-2); color: var(--fg-3); line-height: 1.5; }
+.vlm-status.ok { color: var(--ok); border-color: rgba(75,191,122,.4); }
+.vlm-status.off { color: var(--warn); border-color: rgba(232,181,63,.35); }
+.vlm-status.busy { color: var(--uas); border-color: rgba(72,198,232,.4); }
+.vlm-status.err { color: var(--err); border-color: rgba(239,95,107,.35); }
+
+.vlm-card { border: 1px solid var(--line-2); border-left: 3px solid #7fd6a8; border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; background: linear-gradient(180deg, rgba(127,214,168,.06), transparent); }
+.vlm-card h4 { font-size: 11.5px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vlm-badge { font-size: 9px; padding: 1px 6px; border-radius: 3px; background: rgba(127,214,168,.18); color: #a8e6c4; font-weight: 700; }
+.vlm-badge.warn { background: rgba(232,181,63,.18); color: #ffe1a3; }
+.vlm-meta { font-size: 9.5px; color: var(--fg-3); margin-left: auto; font-weight: 400; }
+.vlm-verdict { font-size: 10.5px; color: var(--fg-2); margin-bottom: 6px; }
+.vlm-raw { font-family: var(--mono); font-size: 9.5px; color: var(--fg-2); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; max-height: 190px; overflow: auto; white-space: pre-wrap; margin-top: 5px; }
+.vlm-raw-head { font-size: 10px; color: var(--fg-3); margin-top: 7px; }
+
+/* 作戦方針カード */
+.dc-card { border: 1px solid var(--line-2); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; background: var(--bg-2); }
+.dc-card h4 { font-size: 11.5px; margin: 0 0 7px; }
+.dc-row { border-left: 3px solid var(--line-2); padding: 4px 0 4px 9px; margin-bottom: 8px; }
+.dc-row:last-child { margin-bottom: 0; }
+.dc-head { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
+.dc-side { font-size: 10px; color: var(--fg-3); }
+.dc-head b { font-size: 12.5px; }
+.dc-src { font-size: 9.5px; color: var(--fg-3); margin-left: auto; padding: 0 6px; border-radius: 3px; background: var(--bg-3); border: 1px solid var(--line-2); }
+.dc-desc { font-size: 10.5px; color: var(--fg-3); margin-top: 2px; }
+.dc-why { font-size: 11px; color: var(--fg-2); margin-top: 4px; }
+
 .quick-dates { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
 .quick-dates button {
   font: inherit; font-size: 10.5px; padding: 3px 8px; cursor: pointer;

@@ -104,6 +104,32 @@
         <input type="checkbox" id="do-sensitivity" checked />
         <span>感度解析を含める（根拠パネル用に各気象要素を単独で振って再実行）</span>
       </label>
+      <p class="note">
+        既定では、気象・地形・影響評価の3系統から<b>ルールベースのエージェント</b>が方針を決定します。
+        上の2つのセレクトで手動上書きもでき、同じ気象条件でも方針が変わると勝率がどう動くかを比較できます。
+      </p>
+
+      <label class="check">
+        <input type="checkbox" id="use-vlm" />
+        <span>ローカル VLM（Ollama）に方針を判断させる</span>
+      </label>
+      <div id="vlm-fields" hidden>
+        <label class="field">
+          <span>モデル</span>
+          <input type="text" id="vlm-model" value="qwen3.6:27b" list="vlm-model-list" />
+          <datalist id="vlm-model-list"></datalist>
+        </label>
+        <div class="row-btns">
+          <button id="vlm-check" class="btn btn-ghost btn-sm">接続とビジョン対応を確認</button>
+        </div>
+      </div>
+      <div id="vlm-status" class="vlm-status">ルールベース判断を使用中</div>
+      <p class="note">
+        3D ビューの画像と気象・地形サマリーを、ローカルで動作する視覚対応モデルに渡して方針を判断させます。
+        出力スキーマは強制せず自由文で受け取り、方針名を読み取れなかった場合は
+        <b>推測で補完せず <code>unparsed</code> として記録</b>し、ルールベースの判断に戻します。
+        推論に要した時間はシミュレーション時間には一切加算されません。
+      </p>
     </section>
 
     <section class="block collapsible" id="params-block">
@@ -171,6 +197,8 @@
     </nav>
 
     <div class="tab-body" id="tab-evidence">
+      <div id="vlm-panel"></div>
+      <div id="doctrine-panel"></div>
       <div id="scenarios"></div>
       <h3 class="sec">気象要因の寄与</h3>
       <div id="evidence-factors"></div>
