@@ -98,7 +98,15 @@ function runSweep({ raw, params, baseWeather, scenario, trials = 80, visAxis = V
     grid.push(row);
   }
 
-  return { grid, visAxis, groundAxis: groundAxis.map((g) => ({ id: g.id, label: g.label })), trials, totalTrials: total * trials };
+  return {
+    grid,
+    visAxis,
+    groundAxis: groundAxis.map((g) => ({ id: g.id, label: g.label })),
+    trials,
+    totalTrials: total * trials,
+    // 2 軸に現れない固定条件。読み取りの前提として UI に表示する。
+    baseWeather,
+  };
 }
 
 function applyOverride(doctrine, ov) {

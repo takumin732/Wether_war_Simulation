@@ -104,8 +104,10 @@ export function cellSpeedKmh(T, i, ground, params) {
   const onRoad = T.road[i] > 0;
   const paved = T.road[i] >= 2;
 
-  // 水域は不通（橋梁＝道路ランク2以上が重なるセルのみ通過可）
-  if (T.water[i] >= 2 && !paved) return 0;
+  // 水域は不通（橋梁＝道路ランク2以上が重なるセルのみ通過可）。
+  // ランク3以上＝本流・湖沼のみを障害とし、小川・用水路（ランク2以下）は
+  // 車両にとって決定的な障害ではないため通行可能として扱う。
+  if (T.water[i] >= 3 && !paved) return 0;
   if (T.slopeDeg[i] > m.maxSlopeDeg) return 0;
 
   let base;
@@ -334,7 +336,7 @@ export function lonLatToIndex(T, bbox, lon, lat) {
 
 /** 水域を避けた最寄りの陸上セルへスナップ */
 export function snapToLand(T, idx, maxRing = 8) {
-  if (T.water[idx] < 2) return idx;
+  if (T.water[idx] < 3) return idx;
   const n = T.n;
   const x0 = idx % n;
   const y0 = (idx / n) | 0;
@@ -346,7 +348,7 @@ export function snapToLand(T, idx, maxRing = 8) {
         const y = y0 + dy;
         if (x < 0 || y < 0 || x >= n || y >= n) continue;
         const i = y * n + x;
-        if (T.water[i] < 2) return i;
+        if (T.water[i] < 3) return i;
       }
     }
   }
@@ -379,7 +381,7 @@ export function terrainStats(T) {
     sumSlope += T.slopeDeg[i];
     if (T.forest[i]) forest++;
     if (T.urban[i]) urban++;
-    if (T.water[i] >= 2) water++;
+    if (T.water[i] >= 3) water++;
     if (T.road[i] > 0) road++;
     if (T.concealment[i] < 0.2) openCells++;
     lo = Math.min(lo, T.elev[i]);

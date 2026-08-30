@@ -16,7 +16,7 @@ import { buildTerrain, terrainStats, lonLatToIndex, snapToLand } from './terrain
 import { deriveGroundState, fetchWeatherSeries, synthesizeSeries } from './weather.js';
 import { computeMilitaryIndex } from './militaryIndex.js';
 import { buildOsintSummary } from './osint.js';
-import { decideDoctrine } from './agents/doctrine.js';
+import { decideDoctrine, UAS_POSTURES, ARMOR_POSTURES } from './agents/doctrine.js';
 import { prepareScenario, runMonteCarlo } from './engine.js';
 import { buildScenarios, validateForecast, sensitivityAnalysis } from './tacticalForecast.js';
 
@@ -33,7 +33,7 @@ export class AuditLog {
   }
 
   /**
-   * @param {'stage'|'input'|'output'|'param'|'review'|'error'|'export'|'llm'} kind
+   * @param {'stage'|'input'|'output'|'param'|'review'|'error'|'export'} kind
    * @param {string} actor 誰／どのエージェントの行為か
    * @param {string} summary 人が読める1行要約
    * @param {object} [payload] 構造化された詳細（判断根拠を含む）
@@ -114,7 +114,7 @@ export const STAGES = [
   { id: 'weather', name: '気象予報エージェント', agent: '気象', fns: ['F-01', 'F-02', 'F-03', 'F-04'], desc: '公開気象APIから時系列を取得し、地表状態（泥濘・積雪・凍結）を導出する' },
   { id: 'index', name: 'ミリタリーインデックスエージェント', agent: '影響評価', fns: ['F-05', 'F-06', 'F-07', 'F-08'], desc: '気象条件から装備・人員への影響をカテゴリ別に指標化する' },
   { id: 'osint', name: 'OSINTエージェント', agent: 'OSINT', fns: ['F-09', 'F-10', 'F-11', 'F-12'], desc: '公開地理情報を地理タグ・時系列・信頼度つきで構造化する' },
-  { id: 'doctrine', name: '作戦方針決定', agent: '戦術予測(上位)', fns: ['F-13'], desc: '3系統を統合し、両部隊の作戦方針を決定する（LLM接続点）' },
+  { id: 'doctrine', name: '作戦方針決定', agent: '戦術予測(上位)', fns: ['F-13'], desc: '気象・影響評価・地形の3系統を統合し、両部隊の作戦方針と機動経路を決定する' },
   { id: 'simulate', name: 'シミュレーション実行', agent: 'MASエンジン', fns: ['F-14'], desc: 'モンテカルロ試行を実行し勝敗分布を得る' },
   { id: 'forecast', name: 'シナリオ生成・妥当性チェック', agent: '戦術予測(下位)', fns: ['F-14', 'F-15', 'F-16'], desc: '確率と根拠つきのシナリオを生成し、矛盾・外れ値を検査する' },
 ];
@@ -313,13 +313,12 @@ export class Orchestrator {
       try {
         let doctrine = decideDoctrine(S.mi, S.ground, S.tStats, S.weather);
 
-        // LLM が方針を決めた場合はそれで置き換える（呼び出しは UI 側で行い結果を渡す）
-        if (input.llmDoctrine) {
-          doctrine = input.llmDoctrine;
-        }
-        // ユーザーによる手動上書き
+        // 外部エージェント（ローカル VLM 等）が方針を返した場合はそれを採用する。
+        // 呼び出しは UI 側で行い、結果だけをここへ渡す。
+        if (input.doctrineFromAgent) doctrine = input.doctrineFromAgent;
+
+        // ユーザーによる手動上書き（外部エージェントより優先）
         if (input.doctrineOverride?.uas || input.doctrineOverride?.armor) {
-          const { UAS_POSTURES, ARMOR_POSTURES } = await import('./agents/doctrine.js');
           if (input.doctrineOverride.uas && UAS_POSTURES[input.doctrineOverride.uas]) {
             doctrine = { ...doctrine, uas: { posture: UAS_POSTURES[input.doctrineOverride.uas], reason: 'ユーザーによる手動指定。自動決定された方針を上書きしています。', source: 'manual' } };
           }

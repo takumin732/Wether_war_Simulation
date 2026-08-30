@@ -6,7 +6,9 @@ import { THEATERS } from './core/theaters.js';
 import { defaultParams, PARAM_META, getParam, setParam } from './core/params.js';
 import { WEATHER_PRESETS, dewPointFromRh, GROUND_LABEL_JA, weatherCodeJa } from './core/weather.js';
 import { cellSpeedKmh } from './core/terrain.js';
-import { UAS_POSTURES, ARMOR_POSTURES } from './core/agents/doctrine.js';
+import { UAS_POSTURES, ARMOR_POSTURES, decideDoctrine } from './core/agents/doctrine.js';
+import { VLM_DEFAULTS, listVlmModels, verifyVision, requestVlmDoctrine } from './core/agents/vlmDoctrine.js';
+import { SOURCE_REGISTRY } from './core/osint.js';
 import { AuditLog, Orchestrator, STAGES, ROLES } from './core/orchestrator.js';
 import { createScene, OVERLAY_MODES } from './viz/scene.js';
 import { renderWinGauge, renderIndexBars, renderSweep, renderSensitivity, renderTrialStrip, SIDE_COLOR } from './viz/charts.js';
@@ -34,6 +36,9 @@ const app = {
   scenario: { ewLevel: 'medium', trials: 100 },
   doctrineOverride: { uas: '', armor: '' },
   doSensitivity: true,
+  useVlm: false,
+  vlmSettings: { ...VLM_DEFAULTS },
+  vlmResult: null,
   role: 'analyst',
   sweep: null,
   playing: false,
@@ -410,25 +415,27 @@ async function run(from = 'terrain') {
   banner(null);
 
   const needScene = from === 'terrain';
-  try {
-    await orch.run(
-      {
-        ...currentInput(),
-        onStage: async (id) => {
-          markStageRunning(id);
-          // 地形段階が終わった時点で 3D を先に立ち上げ、残りの段階を待たずに見せる
-          if (needScene && id === 'weather' && orch.state.terrain) {
-            scene.setTheater(app.raw, orch.state.terrain);
-            $('#scene-status').hidden = true;
-            renderOverlayLegend();
-            renderPipeline();
-          }
-          await yieldToUi();
-        },
-      },
-      from
-    );
+  const input = currentInput();
 
+  try {
+    input.onStage = async (id) => {
+      markStageRunning(id);
+      // 地形段階が終わった時点で 3D を先に立ち上げ、残りの段階を待たずに見せる
+      if (needScene && id === 'weather' && orch.state.terrain) {
+        scene.setTheater(app.raw, orch.state.terrain);
+        $('#scene-status').hidden = true;
+        renderOverlayLegend();
+        renderPipeline();
+      }
+      // 方針決定の直前でローカル VLM に問い合わせる。この時点で気象・影響評価・
+      // OSINT は確定しており、3D ビューも描画済みなので画像を添付できる。
+      if (id === 'doctrine' && app.useVlm) {
+        input.doctrineFromAgent = await callVlmDoctrine();
+      }
+      await yieldToUi();
+    };
+
+    await orch.run(input, from);
     afterRun();
   } catch (e) {
     console.error(e);
@@ -452,10 +459,21 @@ function afterRun() {
   if (S.mc?.heat) scene.setHeat(S.mc.heat);
   renderOverlayLegend();
 
+  // VLM が有効な場合は経路 45% 地点にドローン FPV マーカーを表示する。
+  // 俯瞰ビュー上でドローンがどこを飛んでいるかを示す視野錐台ビジュアライザーも同時に更新。
+  if (app.useVlm && S.ctx?.routes) {
+    const altM = S.weather?.visibilityM < 2000 ? 50 : 80;
+    scene.autoFpv(S.ctx.routes, 0.45, altM);
+  } else {
+    scene.hideFpv();
+  }
+
   renderWeatherReadout();
   renderWinGauge($('#win-gauge'), S.mc);
   renderTrialStrip($('#trial-strip'), S.mc);
   renderIndexBars($('#index-bars'), S.mi);
+  renderVlmPanel();
+  renderDoctrinePanel();
   renderScenarios();
   renderEvidenceFactors();
   renderSensitivity($('#sensitivity'), S.sensitivity);
@@ -473,6 +491,247 @@ function afterRun() {
   // 自動決定された方針をセレクトに反映（上書き指定がない場合）
   if (!app.doctrineOverride.uas) $('#uas-posture').value = '';
   if (!app.doctrineOverride.armor) $('#armor-posture').value = '';
+}
+
+/* ================================================================== */
+/* ローカル VLM 方針エージェント                                        */
+/* ================================================================== */
+
+/**
+ * 方針決定をローカル VLM に委ねる。
+ * 到達できない・読み取れないときは null を返し、orchestrator はルールベースの
+ * 判断にそのまま進む。方針を推測で補完することはしない。
+ */
+async function callVlmDoctrine() {
+  const S = orch.state;
+  setVlmStatus('busy', `${app.vlmSettings.model} に問い合わせ中…（俯瞰 + ドローンFPV画像 + 気象・地形サマリー）`);
+
+  const fallback = decideDoctrine(S.mi, S.ground, S.tStats, S.weather);
+  const routes = S.ctx?.routes
+    ? { roadKm: S.ctx.routes.road.totalKm, crossKm: S.ctx.routes.cross.totalKm }
+    : { roadKm: 0, crossKm: 0 };
+
+  // --- 画像1: 俯瞰3Dビュー ---
+  let imageDataUrl = null;
+  try {
+    imageDataUrl = scene.captureDataUrl(768, 'image/png');
+  } catch {
+    /* 画像なしでも続行する（その事実は結果に残る） */
+  }
+
+  // --- 画像2: 無人機の一人称視点（FPV）---
+  // 機動経路の 45% 地点の上空から、機甲部隊の進行方向を見た映像を描画する。
+  // 低視程時に高度を下げるのは、雲底・霧の下に潜って可視性を確保するという
+  // 実際の低空運用の振る舞いに合わせるため。
+  // 気象視程は霧としてこの画像に反映されるので、モデルは「数値としての視程」と
+  // 「画像として見える視程」の両方を同じ条件として受け取る。
+  let fpvDataUrl = null;
+  let fpvMeta = null;
+  try {
+    const route = S.ctx?.routes?.road ?? S.ctx?.routes?.cross;
+    if (!route) throw new Error('機動経路が未算出');
+
+    const FPV_PROGRESS = 0.45;
+    const altM = S.weather?.visibilityM < 2000 ? 50 : 80;
+    const last = route.path.length - 1;
+    const k = Math.max(0, Math.min(last, Math.round(FPV_PROGRESS * last)));
+    const kLook = Math.min(last, k + Math.max(3, Math.round(last * 0.12)));
+
+    fpvDataUrl = scene.renderFpv({
+      fromIdx: route.path[k],
+      lookIdx: route.path[kLook],
+      altM,
+      visibilityM: S.weather?.visibilityM ?? null,
+    });
+
+    // 方位はグリッド座標系から求める（+y が北、+x が東）
+    const n = S.terrain.n;
+    const dx = (route.path[kLook] % n) - (route.path[k] % n);
+    const dy = Math.floor(route.path[kLook] / n) - Math.floor(route.path[k] / n);
+    const azimuthDeg = dx === 0 && dy === 0 ? 0 : (Math.round((Math.atan2(dx, dy) * 180) / Math.PI) + 360) % 360;
+    fpvMeta = { altM, azimuthDeg, progressPct: FPV_PROGRESS * 100, visibilityM: S.weather?.visibilityM ?? null };
+  } catch (err) {
+    // FPV が撮れなくても俯瞰画像だけで続行する。撮れなかった事実は残す。
+    audit.append('error', 'FPV描画', `FPV 画像を生成できませんでした（${err.message}）。俯瞰画像のみで継続します。`, null);
+    fpvDataUrl = null;
+    fpvMeta = null;
+  }
+
+  const result = await requestVlmDoctrine({
+    settings: app.vlmSettings,
+    imageDataUrl,
+    fpvDataUrl,
+    fpvMeta,
+    fallbackDoctrine: fallback,
+    context: {
+      overlay: OVERLAY_MODES[scene.overlay]?.name ?? '地表被覆',
+      theater: { name: app.raw.name, sizeKm: app.raw.sizeKm, terrainType: app.raw.profile.terrainType },
+      terrain: S.tStats,
+      weather: S.weather,
+      ground: S.ground,
+      militaryIndex: S.mi,
+      force: {
+        strikeCount: app.params.drone.force.strikeCount,
+        reconCount: app.params.drone.force.reconCount,
+        vehicleCount: app.params.tank.force.vehicleCount,
+        abortLossRatio: app.params.tank.force.abortLossRatio,
+      },
+      routes,
+      sim: { maxTicks: app.params.sim.maxTicks, tickMinutes: app.params.sim.tickMinutes },
+      postures: {
+        uas: Object.values(UAS_POSTURES),
+        armor: Object.values(ARMOR_POSTURES),
+      },
+    },
+  });
+
+  app.vlmResult = result;
+
+  if (result.status === 'unreachable') {
+    setVlmStatus('err', result.message);
+    audit.append('error', 'ローカルVLM', `VLM に到達できずルールベースへ: ${result.message}`, null);
+    return null;
+  }
+
+  const imgNote = [
+    result.imageAttached ? '俯瞰画像あり' : '俯瞰画像なし',
+    result.fpvAttached ? `FPV画像あり（高度${result.fpvMeta?.altM ?? '?'}m）` : 'FPV画像なし',
+  ].join('・');
+  const kind = result.status === 'ok' ? 'ok' : 'off';
+  setVlmStatus(kind, `${result.message}（${result.model} / 推論 ${(result.inferenceMs / 1000).toFixed(1)} 秒 / ${imgNote}）`);
+  audit.append(
+    'output',
+    'ローカルVLM方針エージェント',
+    `VLM 応答を ${result.status} として解釈（無人機=${result.interpretation.uas?.id ?? '読取不能'} / 機甲=${result.interpretation.armor?.id ?? '読取不能'}）`,
+    {
+      model: result.model,
+      inferenceMs: result.inferenceMs,
+      imageAttached: result.imageAttached,
+      fpvAttached: result.fpvAttached,
+      fpvMeta: result.fpvMeta,
+      overlay: OVERLAY_MODES[scene.overlay]?.name,
+      matched: result.interpretation.matched,
+      evalCounts: result.evalCounts,
+      rawReply: result.raw,
+      note: '推論に要した実時間はシミュレーション時間には加算されていません。',
+    }
+  );
+
+  // unparsed のときは方針を作らずルールベースへ戻す
+  return result.status === 'unparsed' ? null : result.doctrine;
+}
+
+/**
+ * Ollama への接続と、指定モデルのビジョン対応を確認する。
+ * ビジョン非対応のモデルを黙って通さないのが要点（画像を無視して答えられてしまう）。
+ */
+async function checkVlmConnection() {
+  setVlmStatus('busy', 'ローカル VLM（Ollama）を確認中…');
+  const tags = await listVlmModels(app.vlmSettings.baseUrl);
+
+  if (!tags.available) {
+    setVlmStatus(
+      'err',
+      `Ollama に接続できません（${tags.reason}）。"ollama serve" を起動し、視覚対応モデルを "ollama pull" してください。接続できるまではルールベース判断で動作します。`
+    );
+    return false;
+  }
+
+  $('#vlm-model-list').innerHTML = tags.models.map((m) => `<option value="${m.name}">${m.sizeGB.toFixed(1)} GB</option>`).join('');
+
+  if (!tags.models.length) {
+    setVlmStatus('off', 'Ollama は起動していますが、モデルが1つもありません。"ollama pull <視覚対応モデル>" を実行してください。');
+    return false;
+  }
+  if (!tags.models.some((m) => m.name === app.vlmSettings.model)) {
+    setVlmStatus(
+      'off',
+      `モデル「${app.vlmSettings.model}」が見つかりません。利用可能: ${tags.models.map((m) => m.name).join(', ')}`
+    );
+    return false;
+  }
+
+  const vision = await verifyVision(app.vlmSettings.model, app.vlmSettings.baseUrl);
+  if (!vision.ok) {
+    setVlmStatus('err', vision.reason);
+    audit.append('error', 'ローカルVLM', `ビジョン対応の確認に失敗: ${vision.reason}`, null);
+    return false;
+  }
+
+  setVlmStatus('ok', `${app.vlmSettings.model} 使用可能（capabilities: ${vision.capabilities.join(', ')}）。次回の実行から方針判断に使用します。`);
+  audit.append('input', 'ローカルVLM', `モデル ${app.vlmSettings.model} のビジョン対応を確認`, { capabilities: vision.capabilities });
+  if (orch.state.mi) run('doctrine');
+  return true;
+}
+
+function setVlmStatus(kind, msg) {
+  const el = $('#vlm-status');
+  el.className = `vlm-status ${kind}`;
+  el.textContent = msg;
+}
+
+/** VLM の生の返答と、そこから何を読み取ったかを並べて見せる */
+function renderVlmPanel() {
+  const host = $('#vlm-panel');
+  const r = app.vlmResult;
+  if (!app.useVlm || !r || r.status === 'unreachable') {
+    host.innerHTML = '';
+    return;
+  }
+  const badge =
+    r.status === 'ok'
+      ? '<span class="vlm-badge">読取成功</span>'
+      : r.status === 'partial'
+        ? '<span class="vlm-badge warn">一部のみ読取</span>'
+        : '<span class="vlm-badge warn">unparsed</span>';
+
+  host.innerHTML = `<div class="vlm-card">
+    <h4><span class="vlm-badge">ローカルVLM</span>${badge}
+      <span class="vlm-meta">${escapeHtml(r.model)} ／ 推論 ${(r.inferenceMs / 1000).toFixed(1)} 秒${r.evalCounts?.responseTokens ? ` ／ 出力 ${r.evalCounts.responseTokens} tok` : ''}</span></h4>
+    <div class="vlm-verdict">
+      ${escapeHtml(r.message)}<br>
+      読み取り: 無人機部隊 = <b>${r.interpretation.uas ? escapeHtml(r.interpretation.uas.name) : '読み取れず'}</b>、
+      機甲部隊 = <b>${r.interpretation.armor ? escapeHtml(r.interpretation.armor.name) : '読み取れず'}</b>
+      ${r.imageAttached ? '' : '<br><b style="color:var(--warn)">画像を添付できませんでした</b>'}
+    </div>
+    <div class="vlm-raw-head">モデルの生の返答（出力スキーマは強制していません）</div>
+    <div class="vlm-raw">${escapeHtml(r.raw || '（空の返答）')}</div>
+  </div>`;
+}
+
+/* ================================================================== */
+/* 作戦方針パネル                                                      */
+/* ================================================================== */
+
+/**
+ * 両エージェントが選んだ作戦方針と、その理由を最上部に置く。
+ * 勝率という結果より先に「どういう判断が結果を作ったか」を見せるための配置。
+ */
+function renderDoctrinePanel() {
+  const host = $('#doctrine-panel');
+  const d = orch.state.doctrine;
+  if (!d) {
+    host.innerHTML = '';
+    return;
+  }
+  const srcJa = {
+    'rule-based': 'ルールベース判断',
+    manual: 'ユーザーによる手動指定',
+    vlm: 'ローカル VLM の判断',
+  };
+  const row = (side, color, label, x) => `
+    <div class="dc-row" style="border-left-color:${color}">
+      <div class="dc-head"><span class="dc-side">${label}</span>
+        <b>${escapeHtml(x.posture.name)}</b>
+        <span class="dc-src">${srcJa[x.source] ?? x.source}</span></div>
+      <div class="dc-desc">${escapeHtml(x.posture.desc)}</div>
+      <div class="dc-why">${escapeHtml(x.reason)}</div>
+    </div>`;
+  host.innerHTML = `<div class="dc-card">
+    <h4>作戦方針の決定 <small>F-13 — 気象・地形・影響評価の3系統を統合</small></h4>
+    ${row('uas', SIDE_COLOR.uas, '無人機部隊', d.uas)}
+    ${row('armor', SIDE_COLOR.armor, '機甲部隊', d.armor)}
+  </div>`;
 }
 
 function makeTrafficFn() {
@@ -736,17 +995,14 @@ function renderReviewTab() {
 }
 
 function renderSourcesTab() {
-  const host = $('#sources-list');
-  import('./core/osint.js').then(({ SOURCE_REGISTRY }) => {
-    host.innerHTML = SOURCE_REGISTRY.map(
-      (s) => `<div class="source">
-        <div class="source-head"><span class="source-title">${s.label}</span><span class="rel rel-${s.reliability}">${s.reliability}</span></div>
-        <div class="source-detail">${s.detail}</div>
-        <div class="source-meta">取得: ${s.access} ／ ライセンス: ${s.license}${s.url ? ` ／ <a href="${s.url}" target="_blank" rel="noopener">出典</a>` : ''}</div>
-        <div class="source-meta">格付けの根拠: ${s.reliabilityWhy}</div>
-      </div>`
-    ).join('');
-  });
+  $('#sources-list').innerHTML = SOURCE_REGISTRY.map(
+    (s) => `<div class="source">
+      <div class="source-head"><span class="source-title">${s.label}</span><span class="rel rel-${s.reliability}">${s.reliability}</span></div>
+      <div class="source-detail">${s.detail}</div>
+      <div class="source-meta">取得: ${s.access} ／ ライセンス: ${s.license}${s.url ? ` ／ <a href="${s.url}" target="_blank" rel="noopener">出典</a>` : ''}</div>
+      <div class="source-meta">格付けの根拠: ${s.reliabilityWhy}</div>
+    </div>`
+  ).join('');
 }
 
 function renderTraceability() {
@@ -920,6 +1176,14 @@ function showSweepDetail(cell, meta) {
 function renderSweepInsight(sweep) {
   const host = $('#sweep-insight');
   const out = [];
+
+  // 2 軸に現れない条件（風・降水・湿度・雲量）は基準シナリオの値で固定される。
+  // これらは結果を大きく左右するので、何が固定されているかを必ず示す。
+  const b = sweep.baseWeather ?? orch.state.weather;
+  const fixed = b
+    ? `<div class="ins" style="border-left-color:var(--warn)"><b>固定した条件</b>：平均風 ${b.windMs.toFixed(1)} / 突風 ${b.gustMs.toFixed(1)} m/s、降水 ${b.precipMmH.toFixed(2)} mm/h、相対湿度 ${b.humidityPct.toFixed(0)}%、下層雲 ${b.cloudLowPct.toFixed(0)}%。` +
+      `これらは軸に現れませんが結果を大きく左右します（特に湿度が高いまま気温を下げると着氷リスクが立ち、寒冷側の行が一様に機甲有利へ寄ります）。</div>`
+    : '';
   for (let r = 0; r < sweep.grid.length; r++) {
     const row = sweep.grid[r];
     const label = sweep.groundAxis[r].label;
@@ -942,13 +1206,22 @@ function renderSweepInsight(sweep) {
         `<div class="ins"><b>${label}</b>：視程 <b>${flip.visKm < 1 ? `${(flip.visKm * 1000).toFixed(0)} m` : `${flip.visKm.toFixed(1)} km`}</b> 付近で優劣が反転（${flip.from.toFixed(0)}% → ${flip.to.toFixed(0)}%）。これより視程が悪ければ機甲部隊が、良ければ無人機部隊が優位。</div>`
       );
     } else {
-      const mean = row.filter((c) => c.armorWinPct != null).reduce((a, c) => a + c.armorWinPct, 0) / row.length;
-      out.push(
-        `<div class="ins"><b>${label}</b>：視程を ${sweep.visAxis[0]}km〜${sweep.visAxis.at(-1)}km まで振っても反転しない（平均 ${mean.toFixed(0)}%）。${mean < 50 ? '地表状態が機動を強く制約しており、視程では覆せない。' : 'この地表状態では機甲部隊が一貫して優位。'}</div>`
-      );
+      const valid = row.filter((c) => c.armorWinPct != null);
+      const mean = valid.reduce((a, c) => a + c.armorWinPct, 0) / Math.max(1, valid.length);
+      // 反転しない理由を、そのセルで選ばれた方針から読み取る
+      const postures = {};
+      for (const c of valid) postures[c.uasPostureName] = (postures[c.uasPostureName] ?? 0) + 1;
+      const dominant = Object.entries(postures).sort((a, b) => b[1] - a[1])[0];
+      const why =
+        mean < 50
+          ? '地表状態が機動を強く制約しており、視程の改善では覆せない。'
+          : dominant && dominant[1] > valid.length * 0.6 && dominant[0] === '温存・気象窓待ち'
+            ? `視程以外の要因（着氷・突風・降水）で無人機の運用そのものが抑制されており、全域で方針が「${dominant[0]}」に固定されている。視程を良くしても飛べない。`
+            : 'この地表状態では機甲部隊が一貫して優位。';
+      out.push(`<div class="ins"><b>${label}</b>：視程を ${sweep.visAxis[0]}km〜${sweep.visAxis.at(-1)}km まで振っても反転しない（平均 ${mean.toFixed(0)}%）。${why}</div>`);
     }
   }
-  host.innerHTML = `<h4 style="font-size:11.5px;margin:0 0 6px">読み取り</h4>${out.join('')}`;
+  host.innerHTML = `<h4 style="font-size:11.5px;margin:0 0 6px">読み取り</h4>${fixed}${out.join('')}`;
 }
 
 /* ================================================================== */
@@ -973,6 +1246,34 @@ function wireControls() {
     app.doSensitivity = e.target.checked;
     if (orch.state.mc) run('forecast');
   });
+
+  $('#vlm-model').addEventListener('change', (e) => {
+    app.vlmSettings.model = e.target.value.trim() || VLM_DEFAULTS.model;
+  });
+
+  $('#use-vlm').addEventListener('change', async (e) => {
+    app.useVlm = e.target.checked;
+    $('#vlm-fields').hidden = !app.useVlm;
+    if (!app.useVlm) {
+      app.vlmResult = null;
+      renderVlmPanel();
+      scene.hideFpv(); // 俯瞰ビューからドローン位置マーカーを消す
+      setVlmStatus('', 'ルールベース判断を使用中');
+      scene.hideFpv(); // VLM OFF → FPV マーカーも非表示
+      audit.append('input', 'user', 'ローカル VLM による方針判断を無効化', null);
+      return;
+    }
+    // VLM ON → 経路が既に確定していればすぐにマーカーを表示
+    const S = orch.state;
+    if (S.ctx?.routes) {
+      const altM = S.weather?.visibilityM < 2000 ? 50 : 80;
+      scene.autoFpv(S.ctx.routes, 0.45, altM);
+    }
+    audit.append('input', 'user', 'ローカル VLM による方針判断を有効化', { model: app.vlmSettings.model });
+    await checkVlmConnection();
+  });
+
+  $('#vlm-check').addEventListener('click', () => checkVlmConnection());
 
   $('#role-select').addEventListener('change', (e) => {
     app.role = e.target.value;

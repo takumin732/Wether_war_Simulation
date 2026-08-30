@@ -1,6 +1,18 @@
+# 依存関係・ビルド成果物
 node_modules/
 dist/
+
+# ベイク処理の途中経過キャッシュ（再実行で再生成される）
 .cache/
-*.log
+
+# ローカル環境固有の設定
+.claude/settings.local.json
+
+# 資格情報
 .env
 .env.*
+
+# OS / エディタ
+.DS_Store
+Thumbs.db
+*.log

@@ -3,16 +3,20 @@
  *
  * 本システムのエージェント構成は 2 段になっている。
  *
- *   [上位] ドクトリン決定 … 気象・地形の全体像を「読んで」部隊としての方針を決める。
- *                            LLM（マルチモーダル）を接続できる層。1シナリオにつき1回。
+ *   [上位] ドクトリン決定 … 気象・地形・影響評価の全体像から、部隊としての方針を決める。
+ *                            1 シナリオにつき 1 回だけ実行される、判断の粒度が粗い層。
  *   [下位] 行動選択       … 方針を重みとして、毎ティックの行動を効用比較で選ぶ。
- *                            決定論的で高速。モンテカルロ100試行×48ティックを回すのはこちら。
+ *                            モンテカルロ 100 試行 × 48 ティックを回すのはこちら。
  *
- * この分離には理由がある。100 試行すべてで LLM を呼べば、コストと遅延に加えて
- * 「同じ入力なのに毎回違う理由で違う行動をとる」という再現不能性が生じ、
- * トレーサビリティ要件（FR-20）と監査要件（FR-24）を満たせない。
- * LLM には「方針とその根拠」という検証可能な単位を出力させ、
- * 実行の再現性は下位層が担保する。
+ * この 2 段構成には理由がある。1 ティックごとの判断まで含めて全部を
+ * 「重い推論」で行うと、同じ入力でも実行のたびに異なる経過をたどりうるため、
+ * トレーサビリティ要件（FR-20）と監査要件（FR-24）を満たせなくなる。
+ * 上位層が出すのは「方針とその根拠」という検証可能な単位に限り、
+ * 実行の再現性は下位層（乱数シード固定）が担保する。
+ *
+ * 上位層は差し替え可能なインターフェースとして設計してある。
+ * 本実装はルールベースだが、ユーザーが UI から方針を手動指定することもでき、
+ * 「方針が変わると勝率がどう動くか」を同一気象条件で比較できる。
  */
 
 /** 無人機部隊の取りうる作戦方針 */
@@ -75,7 +79,7 @@ export const ARMOR_POSTURES = {
 };
 
 /**
- * ルールベースのドクトリン決定（LLM 不使用時の既定）。
+ * ルールベースのドクトリン決定。
  * ミリタリーインデックスの各項目から、その気象条件で理にかなった方針を選ぶ。
  *
  * @param {ReturnType<import('../militaryIndex.js').computeMilitaryIndex>} mi
@@ -124,25 +128,5 @@ export function decideDoctrine(mi, ground, tStats, weather) {
   return {
     uas: { posture: uas, reason: uasReason, source: 'rule-based' },
     armor: { posture: armor, reason: armorReason, source: 'rule-based' },
-  };
-}
-
-/** LLM 応答（posture id + reason）をドクトリンに束ねる */
-export function doctrineFromLlm(llm, fallback) {
-  const uasP = UAS_POSTURES[llm?.uas?.posture] ?? fallback.uas.posture;
-  const armorP = ARMOR_POSTURES[llm?.armor?.posture] ?? fallback.armor.posture;
-  return {
-    uas: {
-      posture: uasP,
-      reason: llm?.uas?.reason || fallback.uas.reason,
-      source: 'llm',
-      raw: llm?.uas,
-    },
-    armor: {
-      posture: armorP,
-      reason: llm?.armor?.reason || fallback.armor.reason,
-      source: 'llm',
-      raw: llm?.armor,
-    },
   };
 }

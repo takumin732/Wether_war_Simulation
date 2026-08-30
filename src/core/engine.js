@@ -55,7 +55,7 @@ const clamp01 = (v) => Math.min(1, Math.max(0, v));
  * @param {object} a.params
  * @param {{startIdx:number, goalIdx:number, launchIdx:number}} a.points
  * @param {object} [a.scenario]  { ewLevel: 'low'|'medium'|'high' }
- * @param {object} [a.doctrine]  外部（LLM）決定のドクトリン。未指定ならルールベース。
+ * @param {object} [a.doctrine]  外部から与える作戦方針。未指定ならルールベースで決定する。
  */
 export function prepareScenario({ terrain, weather, ground, tStats, params, points, profile = null, scenario = {}, doctrine = null }) {
   const mi = computeMilitaryIndex(weather, ground, tStats, params);

@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "bake": "node scripts/bake-theater.mjs",
     "bake:all": "node scripts/bake-theater.mjs --all",
-    "llm-proxy": "node server/llm-proxy.mjs"
+    "smoke": "node scripts/smoke-sim.mjs",
+    "record-demo": "node record_demo.js"
   },
   "dependencies": {
     "three": "^0.180.0"
